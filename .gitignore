@@ -1,0 +1,12 @@
+# capdiff private state: contains env-name sidecars and the approval ledger.
+.capdiff/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+report.html
+report2.html
+badge.svg

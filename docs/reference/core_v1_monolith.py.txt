@@ -1,0 +1,879 @@
+"""capdiff core — v1 monolith.
+
+Deliberately kept as one module for the first implementation so that a full
+characterization suite can lock its behavior BEFORE the architecture refactor.
+See docs/ARCHITECTURE.md for the deepening pass.
+
+Design constraints (from docs/THREAT_MODEL.md):
+  * The audit hook must NEVER do I/O, call os.stat/realpath, or call str()/repr()
+    on untrusted objects. All normalization below is purely lexical.
+  * Only audit events documented as pre-action may be used for fail-closed
+    denial. Post-action events are observations only.
+  * Environment VALUES are never written to disk. Only names.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import platform
+import re
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+SCHEMA_VERSION = "capdiff/1"
+NORMALIZER_VERSION = "1.0.0"
+GENESIS = "0" * 64
+EVENT_BUDGET = 200_000
+MAX_CAPABILITIES = 5_000
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_ESCALATION = 3
+EXIT_DENIED = 4
+EXIT_LEDGER = 5
+EXIT_CONFIDENCE = 6
+
+SECRET_ENV_RE = re.compile(
+    r"(SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|PRIVATE|CREDENTIAL|API_KEY|ACCESS_KEY|SESSION_KEY)",
+    re.IGNORECASE,
+)
+CREDENTIAL_PATH_RE = re.compile(
+    r"(^|[/_.-])(\.ssh|\.aws|\.gnupg|id_rsa|id_ed25519|credentials|private_key|\.env|secret|token|keychain|shadow|passwd)([/_.-]|$)",
+    re.IGNORECASE,
+)
+NATIVE_SUFFIXES = (".so", ".pyd", ".dylib", ".dll")
+NATIVE_MODULES = frozenset({"ctypes", "_ctypes", "cffi", "cffi_backend", "dlopen"})
+STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
+
+# "pre"  -> CPython raises the event before the operation; a hook exception
+#          aborts it. These are the ONLY events allowed into fail-closed policy.
+# "post" -> observation only. Never used to claim prevention.
+EVENT_CLASSES = {
+    "open": "pre",
+    "os.remove": "pre",
+    "os.rename": "pre",
+    "os.mkdir": "pre",
+    "os.rmdir": "pre",
+    "os.listdir": "pre",
+    "os.scandir": "pre",
+    "os.chmod": "pre",
+    "os.stat": "post",
+    "subprocess.Popen": "pre",
+    "os.system": "pre",
+    "socket.connect": "pre",
+    "socket.getaddrinfo": "pre",
+    "import": "pre",
+    "ctypes.dlopen": "pre",
+    "exec": "post",
+    "compile": "post",
+}
+
+# Paths that are pure interpreter / capdiff noise. Kept explicit and versioned:
+# the digest of this list is part of every approval, so changing normalization
+# rules invalidates old approvals.
+DEV_NULL_PATHS = frozenset({"/dev/null", "/dev/urandom", "/dev/random", "/dev/zero"})
+_OPAQUE_CAPS = ("unknown:opaque",)
+
+
+class CapabilityDenied(PermissionError):
+    """Raised from the audit hook before an unapproved pre-action operation."""
+
+
+class LedgerError(Exception):
+    """The ledger is missing, malformed, reordered, or cryptographically broken."""
+
+
+class UsageError(Exception):
+    """Invalid CLI use."""
+
+
+def canonical_json(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_text(value) -> str:
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    return hashlib.sha256(value).hexdigest()
+
+
+def short_hash(value) -> str:
+    return sha256_text(canonical_json(value))[:16]
+
+
+def _escape_controls(text: str) -> str:
+    """Losslessly escape control characters in untrusted path/host data.
+
+    A capability token must be a single canonical line. A path containing \n,
+    \r, \t or NUL would otherwise inject lines into text reports, HTML, and the
+    ledger. The marker '~' is escaped too, so the mapping is bijective and two
+    distinct paths can never collapse onto the same token.
+    """
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch == "~":
+            out.append("~007E")
+        elif code < 32 or code == 127:
+            out.append("~%04X" % code)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _final_token(text: str) -> str:
+    """Bound token length while keeping the semantic prefix and uniqueness."""
+    escaped = _escape_controls(text)
+    if len(escaped) <= 512:
+        return escaped
+    return escaped[:80] + "~LONG~" + sha256_text(text)[:32]
+
+
+def normalize_path(value, root: str, home: str):
+    """Purely lexical normalization. No filesystem access (hook-safe).
+
+    Returns a portable token: $ROOT/..., $HOME/..., or $ABS/...
+    Returns None for shapes we must not guess at (integer file descriptors,
+    unknown objects) so the caller records an opaque fallback instead.
+    """
+    if isinstance(value, bool) or isinstance(value, int):
+        return None
+    if isinstance(value, bytes):
+        try:
+            value = os.fsdecode(value)
+        except Exception:
+            return None
+    elif isinstance(value, str):
+        pass
+    elif isinstance(value, Path) and type(value).__module__.startswith("pathlib"):
+        # pathlib is stdlib and safe. Any OTHER os.PathLike would require
+        # calling __fspath__ on an untrusted object, which can run arbitrary
+        # code and re-enter the audit hook. Refuse instead.
+        value = str(value)
+    else:
+        return None
+    value = unicodedata.normalize("NFC", value)
+    if not value:
+        return None
+    path = value if os.path.isabs(value) else os.path.join(root, value)
+    path = os.path.normpath(path).replace(os.sep, "/")
+    root_s = str(root).replace(os.sep, "/").rstrip("/")
+    home_s = str(home).replace(os.sep, "/").rstrip("/")
+    if path == root_s:
+        return "$ROOT"
+    if root_s and path.startswith(root_s + "/"):
+        return _final_token("$ROOT/" + path[len(root_s) + 1 :])
+    if path == home_s:
+        return "$HOME"
+    if home_s and path.startswith(home_s + "/"):
+        return _final_token("$HOME/" + path[len(home_s) + 1 :])
+    return _final_token("$ABS/" + path.lstrip("/"))
+
+
+def _safe_name(value, default: str = "unknown") -> str:
+    """Never call str()/repr() on untrusted objects inside the audit hook."""
+    if isinstance(value, str):
+        return _escape_controls(value[:200])
+    if isinstance(value, bytes):
+        try:
+            return _escape_controls(os.fsdecode(value)[:200])
+        except Exception:
+            return default
+    return default
+
+
+def is_ignored_path(path: str, ignore_prefixes) -> bool:
+    for prefix in ignore_prefixes:
+        if path == prefix or path.startswith(prefix.rstrip("/") + "/"):
+            return True
+    low = path.lower()
+    if low.endswith(".pyc") or "/__pycache__/" in low or low.endswith("/__pycache__"):
+        return True
+    return path in DEV_NULL_PATHS
+
+
+def build_ignore_prefixes(root: str, package_dir: str, extra=()) -> tuple:
+    prefixes = set()
+    for candidate in (
+        getattr(sys, "prefix", ""),
+        getattr(sys, "base_prefix", ""),
+        getattr(sys, "exec_prefix", ""),
+        package_dir,
+        os.path.join(root, ".capdiff"),
+        "/proc",
+        "/sys",
+    ):
+        if candidate:
+            prefixes.add(os.path.normpath(str(candidate)).replace(os.sep, "/").rstrip("/"))
+    for item in extra:
+        if item:
+            prefixes.add(os.path.normpath(str(item)).replace(os.sep, "/").rstrip("/"))
+    return tuple(sorted(prefixes))
+
+
+def _access_from_open(mode, flags) -> str:
+    if isinstance(flags, int):
+        write_bits = (
+            getattr(os, "O_WRONLY", 1)
+            | getattr(os, "O_RDWR", 2)
+            | getattr(os, "O_CREAT", 64)
+            | getattr(os, "O_APPEND", 1024)
+            | getattr(os, "O_TRUNC", 512)
+        )
+        if flags & write_bits:
+            return "write"
+        return "read"
+    mode_text = _safe_name(mode, "r")
+    if any(ch in mode_text for ch in "wax+"):
+        return "write"
+    return "read"
+
+
+def normalize_event(event, args, ctx):
+    """Map one CPython audit event to zero or more canonical capabilities.
+
+    Returns (caps, timing, native_flag, note). This function is called from the
+    audit hook: it must be allocation-light, must not touch the filesystem, and
+    must never raise. Every branch is defensive about argument shape.
+    """
+    timing = EVENT_CLASSES.get(event)
+    if timing is None:
+        return [], None, False, ""
+    root = ctx["root"]
+    home = ctx["home"]
+    ignore = ctx["ignore"]
+    caps = []
+    native = False
+    note = ""
+
+    try:
+        if event == "open":
+            raw = args[0] if len(args) > 0 else None
+            mode = args[1] if len(args) > 1 else "r"
+            flags = args[2] if len(args) > 2 else None
+            # The literal, un-normalized absolute form is used for ignore checks.
+            literal = _safe_name(raw, "")
+            if not literal:
+                return ["file:unknown:fd-or-opaque"], timing, False, "opaque open() argument"
+            abs_literal = (
+                literal
+                if os.path.isabs(literal)
+                else os.path.normpath(os.path.join(root, literal))
+            ).replace(os.sep, "/")
+            if is_ignored_path(abs_literal, ignore):
+                return [], timing, False, ""
+            token = normalize_path(raw, root, home)
+            if token is None:
+                return ["file:unknown:fd-or-opaque"], timing, False, "unresolvable path"
+            caps.append("file:%s:%s" % (_access_from_open(mode, flags), token))
+
+        elif event in ("socket.connect",):
+            addr = args[1] if len(args) > 1 else None
+            if isinstance(addr, tuple) and len(addr) >= 2:
+                host = _safe_name(addr[0], "unknown-host")
+                port = addr[1] if isinstance(addr[1], int) else _safe_name(addr[1], "0")
+                caps.append("net:connect:%s:%s" % (host, port))
+            elif isinstance(addr, str):
+                caps.append("net:connect:unix:%s" % normalize_path(addr, root, home))
+            else:
+                caps.append("net:connect:unknown:%s" % type(addr).__name__)
+                note = "non-standard socket address shape"
+
+        elif event == "socket.getaddrinfo":
+            host = _safe_name(args[0] if len(args) > 0 else None, "unknown-host")
+            port = args[1] if len(args) > 1 and isinstance(args[1], int) else 0
+            caps.append("net:dns:%s:%s" % (host, port))
+            if len(host) > 120 or host.count(".") > 6:
+                note = "long/high-label DNS name; possible tunneling"
+
+        elif event == "subprocess.Popen":
+            executable = args[0] if len(args) > 0 else None
+            argv = args[1] if len(args) > 1 else None
+            name = _safe_name(executable, "")
+            if not name and isinstance(argv, (list, tuple)) and argv:
+                name = _safe_name(argv[0], "")
+            if not name and isinstance(argv, str):
+                # Must go through _safe_name: argv is untrusted and can carry
+                # control characters that would inject lines into reports.
+                name = _safe_name(argv.split(" ", 1)[0], "")
+            base = os.path.basename(name.replace(os.sep, "/")) or "unknown"
+            caps.append("proc:exec:%s" % base)
+            # Exact argv is deliberately NOT stored: it may contain secrets.
+            caps.append("proc:argv:%s" % short_hash(argv))
+            if isinstance(argv, str):
+                caps.append("proc:shell:string-form")
+
+        elif event == "os.system":
+            command = args[0] if len(args) > 0 else ""
+            caps.append("proc:shell:%s" % short_hash(command))
+
+        elif event == "ctypes.dlopen":
+            native = True
+            caps.append("native:dlopen:%s" % short_hash(args[0] if args else None))
+
+        elif event == "import":
+            module = _safe_name(args[0] if len(args) > 0 else None, "")
+            filename = args[1] if len(args) > 1 else None
+            top = module.split(".")[0] if module else ""
+            if not top or top == "capdiff":
+                return [], timing, False, ""
+            # ctypes IS in the stdlib, so this check must come BEFORE the
+            # stdlib-noise filter. Otherwise the most important native escape
+            # hatch is silently discarded.
+            if top in NATIVE_MODULES:
+                native = True
+                caps.append("native:import:%s" % top)
+                note = "arbitrary native execution module imported"
+            elif top in STDLIB or top.startswith("_"):
+                return [], timing, False, ""
+            elif isinstance(filename, str) and filename.lower().endswith(NATIVE_SUFFIXES):
+                native = True
+                caps.append("native:import:%s" % top)
+                note = "native extension module imported"
+            caps.append("import:%s" % top)
+
+        elif event in (
+            "os.remove", "os.rename", "os.mkdir", "os.rmdir",
+            "os.listdir", "os.scandir", "os.chmod", "os.stat",
+        ):
+            verb = event.split(".", 1)[1]
+            raw = args[0] if len(args) > 0 else None
+            literal = _safe_name(raw, "")
+            if not literal:
+                return ["fs:unknown:%s" % verb], timing, False, "opaque fs argument"
+            abs_literal = (
+                literal
+                if os.path.isabs(literal)
+                else os.path.normpath(os.path.join(root, literal))
+            ).replace(os.sep, "/")
+            if is_ignored_path(abs_literal, ignore):
+                return [], timing, False, ""
+            token = normalize_path(raw, root, home)
+            if token is None:
+                return ["fs:unknown:%s" % verb], timing, False, "unresolvable path"
+            if event == "os.rename" and len(args) > 1:
+                dst = normalize_path(args[1], root, home)
+                caps.append("fs:rename:%s->%s" % (token, dst or "$UNKNOWN"))
+            else:
+                caps.append("fs:%s:%s" % (verb, token))
+
+        elif event in ("exec", "compile"):
+            return [], timing, False, ""
+    except Exception:
+        # A hook that raises is worse than an imprecise record. Use a
+        # preallocated tuple so the error path cannot allocate under pressure.
+        return list(_OPAQUE_CAPS), timing, False, "normalizer raised; recorded opaquely"
+
+    return caps, timing, native, note
+
+
+def severity(cap: str) -> str:
+    if cap.startswith(("native:", "net:", "proc:", "unknown:")):
+        return "high"
+    if cap.startswith("fs:") and cap.split(":", 2)[1] in ("chmod", "remove", "rename"):
+        return "high"
+    if cap.startswith("file:write:") and not cap.startswith("file:write:$ROOT"):
+        return "high"
+    if cap.startswith("file:") or cap.startswith("fs:"):
+        if CREDENTIAL_PATH_RE.search(cap):
+            return "high"
+        if "$ABS" in cap or "$HOME" in cap:
+            return "medium"
+        return "low"
+    if cap.startswith("env:"):
+        return "high" if SECRET_ENV_RE.search(cap) else "low"
+    if cap.startswith("import:"):
+        return "medium"
+    return "low"
+
+
+SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3}
+
+
+def capability_digest(capabilities, allow_native=False, symlink_policy="lexical-only",
+                      dns_policy="separate", normalizer_version=NORMALIZER_VERSION) -> str:
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "normalizer_version": normalizer_version,
+        "capabilities": sorted(set(capabilities)),
+        "allow_native": bool(allow_native),
+        "symlink_policy": symlink_policy,
+        "dns_policy": dns_policy,
+    }
+    return "sha256:" + sha256_text(canonical_json(payload))
+
+
+def build_receipt(label, command, capabilities, env_names, event_counts, suppressed,
+                  budget_exceeded, native_detected, notes, ignore_prefixes,
+                  interpreter=None, allow_native=False, error=None) -> dict:
+    caps = sorted(set(capabilities))
+    if len(caps) > MAX_CAPABILITIES:
+        notes = list(notes) + ["capability cap reached; receipt is incomplete"]
+        caps = caps[:MAX_CAPABILITIES]
+        budget_exceeded = True
+    # Environment VALUES are never stored. Even names can be sensitive, and a
+    # full name list turns a receipt into an inventory of the host. We store one
+    # opaque digest instead: any added/removed var changes the capability set,
+    # so approvals still invalidate on drift without leaking names.
+    env_snapshot = sorted(set(env_names))
+    env_names_hash = sha256_text(canonical_json(env_snapshot))
+    caps = sorted(set(caps + ["env:exposure:%s" % env_names_hash[:16]]))
+    confidence = "error" if error else "high"
+    if native_detected or budget_exceeded:
+        confidence = "low"
+    if not error and not native_detected and not budget_exceeded:
+        for cap in caps:
+            if cap.startswith(("unknown:", "file:unknown", "fs:unknown", "net:connect:unknown")):
+                confidence = "medium"
+                break
+    receipt = {
+        "schema_version": SCHEMA_VERSION,
+        "normalizer_version": NORMALIZER_VERSION,
+        "label": label,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "interpreter": interpreter or platform.python_version(),
+        "platform": platform.platform(),
+        "command": list(command),
+        "capabilities": caps,
+        "capability_digest": capability_digest(caps, allow_native=allow_native),
+        "env_name_count": len(env_snapshot),
+        "env_names_hash": "sha256:" + env_names_hash,
+        "event_counts": dict(sorted(event_counts.items())),
+        "suppressed_events": suppressed,
+        "observation_budget_exceeded": bool(budget_exceeded),
+        "native_code_detected": bool(native_detected),
+        "confidence": confidence,
+        "notes": list(dict.fromkeys(n for n in notes if n)),
+        "error": error,
+        "policy": {
+            "allow_native": bool(allow_native),
+            "symlink_policy": "lexical-only",
+            "dns_policy": "separate",
+            "ignore_digest": "sha256:" + sha256_text(canonical_json(list(ignore_prefixes))),
+        },
+        "evidence_classes": {
+            "pre_action": sorted(k for k, v in EVENT_CLASSES.items() if v == "pre"),
+            "post_action": sorted(k for k, v in EVENT_CLASSES.items() if v == "post"),
+        },
+    }
+    return receipt
+
+
+def diff_receipts(old: dict, new: dict) -> dict:
+    o = set(old.get("capabilities", []))
+    n = set(new.get("capabilities", []))
+    added = sorted(n - o)
+    removed = sorted(o - n)
+    grouped = {"high": [], "medium": [], "low": [], "info": []}
+    for cap in added:
+        grouped[severity(cap)].append(cap)
+    top = max(
+        (sev for sev, items in grouped.items() if items),
+        key=lambda s: SEVERITY_ORDER[s],
+        default="info",
+    )
+    notes = []
+    for key in ("normalizer_version", "schema_version"):
+        if old.get(key) != new.get(key):
+            notes.append("%s differs between receipts (%s -> %s)" %
+                         (key, old.get(key), new.get(key)))
+    for key in ("interpreter", "platform"):
+        if old.get(key) != new.get(key):
+            notes.append("%s differs; cross-machine comparison is indicative only" % key)
+    confidence = "high"
+    if old.get("confidence") != "high" or new.get("confidence") != "high":
+        confidence = new.get("confidence") if new.get("confidence") != "high" else old.get("confidence")
+    if notes:
+        confidence = "low" if confidence == "high" else confidence
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "old_label": old.get("label"),
+        "new_label": new.get("label"),
+        "added": added,
+        "removed": removed,
+        "by_severity": grouped,
+        "max_severity": top,
+        "confidence": confidence,
+        "notes": notes,
+        "old_digest": old.get("capability_digest"),
+        "new_digest": new.get("capability_digest"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Ledger: hash-chained, append-only-by-convention, atomically rewritten.
+# ---------------------------------------------------------------------------
+
+def state_dir(root) -> Path:
+    return Path(root) / ".capdiff"
+
+
+def ledger_path(root) -> Path:
+    return state_dir(root) / "ledger.jsonl"
+
+
+def receipts_dir(root) -> Path:
+    return state_dir(root) / "receipts"
+
+
+def env_sidecar_path(root, label: str) -> Path:
+    """Private (0600) store of exact env NAMES, never part of a receipt.
+
+    Needed for enforcement-time scrubbing. Kept out of receipts so a receipt
+    can be committed or shared without leaking the host's environment layout.
+    """
+    return state_dir(root) / "env" / ("%s.json" % label)
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600,
+                 secure_parent: bool = True) -> None:
+    """Atomically replace a file.
+
+    `secure_parent` hardens the *directory* to 0700. That is correct for
+    capdiff's own state files but must NEVER be applied to a user-supplied
+    report path: chmod'ing someone's working directory is an unsafe side
+    effect. Callers writing shareable artifacts pass secure_parent=False.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if secure_parent:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    fd, tmp = tempfile.mkstemp(prefix=".capdiff-tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, str(path))
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def record_hash(record: dict) -> str:
+    payload = {k: v for k, v in record.items() if k != "hash"}
+    return sha256_text(canonical_json(payload))
+
+
+def read_ledger(root) -> list:
+    """Return verified records. Raises LedgerError on ANY inconsistency."""
+    path = ledger_path(root)
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise LedgerError("ledger unreadable: %s" % exc)
+    records = []
+    prev = GENESIS
+    for index, line in enumerate(lines):
+        if not line.strip():
+            raise LedgerError("blank line in ledger at %d" % index)
+        try:
+            record = json.loads(line)
+        except ValueError as exc:
+            raise LedgerError("invalid JSON at ledger index %d: %s" % (index, exc))
+        expected_keys = {"seq", "type", "ts", "actor", "payload", "prev", "hash"}
+        if set(record.keys()) != expected_keys:
+            raise LedgerError("unexpected keys at ledger index %d" % index)
+        if record["seq"] != index:
+            raise LedgerError("non-linear sequence at index %d" % index)
+        if record["prev"] != prev:
+            raise LedgerError("broken hash chain at index %d" % index)
+        if record["hash"] != record_hash(record):
+            raise LedgerError("record hash mismatch at index %d" % index)
+        records.append(record)
+        prev = record["hash"]
+    return records
+
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
+
+
+def head_path(root) -> Path:
+    return state_dir(root) / "ledger.head"
+
+
+@contextlib.contextmanager
+def _ledger_lock(root):
+    """Serialize ledger writers. POSIX flock; Windows degrades to no lock.
+
+    The lock is a separate file so it never participates in the atomic rename
+    of the ledger itself.
+    """
+    if _fcntl is None:
+        yield
+        return
+    path = state_dir(root) / "ledger.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    try:
+        _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
+        yield
+    finally:
+        _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+        handle.close()
+
+
+def append_ledger(root, kind: str, payload: dict, actor: str) -> dict:
+    """Append exactly one canonical JSONL record under an exclusive lock.
+
+    Previously this re-read and rewrote the whole file, so two concurrent
+    `capdiff record` processes silently lost one another's entries. The file
+    format, hash chain, record shape and error messages are unchanged.
+    """
+    with _ledger_lock(root):
+        records = read_ledger(root)
+        prev = records[-1]["hash"] if records else GENESIS
+        record = {
+            "seq": len(records),
+            "type": kind,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "actor": actor,
+            "payload": payload,
+            "prev": prev,
+        }
+        record["hash"] = record_hash(record)
+        path = ledger_path(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(canonical_json(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        atomic_write(head_path(root), canonical_json({
+            "seq": record["seq"], "hash": record["hash"],
+        }) + "\n")
+    return record
+
+
+def verify_head(root, records) -> str:
+    """Compare the chain head against a sealed anchor file.
+
+    A hash chain detects modification of retained records but cannot detect
+    truncation of its own tail. This anchor lets `capdiff verify` detect it,
+    as long as the anchor itself was stored out of band. A process running as
+    the same user can rewrite BOTH files, so this is tamper-evidence, not a
+    security boundary.
+    """
+    path = head_path(root)
+    if not path.is_file():
+        return "no anchor: truncation cannot be detected; store the head in CI"
+    if not records:
+        return "empty chain"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    head = records[-1]
+    if doc.get("seq") != head["seq"] or doc.get("hash") != head["hash"]:
+        raise LedgerError("ledger head does not match sealed anchor (truncation or rollback)")
+    return "anchor ok, %d records" % len(records)
+
+
+def find_approval(root, digest: str):
+    for record in reversed(read_ledger(root)):
+        payload = record["payload"]
+        if record["type"] != "approval":
+            continue
+        if payload.get("capability_digest") != digest:
+            continue
+        if payload.get("schema_version") != SCHEMA_VERSION:
+            return None
+        if payload.get("normalizer_version") != NORMALIZER_VERSION:
+            return None
+        return record
+    return None
+
+
+def approval_is_valid(root, receipt: dict) -> bool:
+    """An approval covers exactly one canonical capability set."""
+    try:
+        records = read_ledger(root)
+    except LedgerError:
+        return False
+    digest = receipt.get("capability_digest")
+    if receipt.get("confidence") == "error":
+        return False
+    if receipt.get("native_code_detected") and not receipt.get("policy", {}).get("allow_native"):
+        return False
+    for record in reversed(records):
+        if record["type"] != "approval":
+            continue
+        payload = record["payload"]
+        if payload.get("capability_digest") != digest:
+            continue
+        if payload.get("schema_version") != SCHEMA_VERSION:
+            return False
+        if payload.get("normalizer_version") != NORMALIZER_VERSION:
+            return False
+        return True
+    return False
+
+
+def load_receipt(root, label: str) -> dict:
+    path = receipts_dir(root) / ("%s.json" % label)
+    if not path.is_file():
+        raise UsageError("no receipt named %r (looked in %s)" % (label, path))
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LedgerError("receipt %r unreadable: %s" % (label, exc))
+    if receipt.get("capability_digest") != capability_digest(
+        receipt.get("capabilities", []),
+        allow_native=receipt.get("policy", {}).get("allow_native", False),
+        normalizer_version=receipt.get("normalizer_version", NORMALIZER_VERSION),
+    ):
+        raise LedgerError("receipt %r fails its own capability digest" % label)
+    return receipt
+
+
+def save_receipt(root, receipt: dict) -> Path:
+    path = receipts_dir(root) / ("%s.json" % receipt["label"])
+    atomic_write(path, canonical_json(receipt) + "\n")
+    return path
+
+
+def default_actor() -> str:
+    return os.environ.get("CAPDIFF_ACTOR") or os.environ.get("USER") or "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+BOUNDARY = (
+    "capdiff is an auditable behavior-diff tool, NOT a sandbox or security boundary. "
+    "Native extensions, ctypes, C libraries, non-Python children, and operations that "
+    "already happened are outside its observation boundary."
+)
+
+
+def render_text_diff(result: dict) -> str:
+    lines = []
+    lines.append("capdiff  %s -> %s" % (result["old_label"], result["new_label"]))
+    lines.append("confidence: %s   max severity: %s" % (result["confidence"], result["max_severity"]))
+    lines.append("")
+    if not result["added"]:
+        lines.append("  no new capabilities observed")
+    else:
+        for sev in ("high", "medium", "low"):
+            items = result["by_severity"][sev]
+            if items:
+                lines.append("  %s (%d)" % (sev.upper(), len(items)))
+                for cap in items:
+                    lines.append("    + %s" % cap)
+    if result["removed"]:
+        lines.append("  removed (%d)" % len(result["removed"]))
+        for cap in result["removed"]:
+            lines.append("    - %s" % cap)
+    for note in result["notes"]:
+        lines.append("  note: %s" % note)
+    lines.append("")
+    lines.append(BOUNDARY)
+    return "\n".join(lines)
+
+
+def render_html_diff(result: dict) -> str:
+    colors = {"high": "#b42318", "medium": "#b54708", "low": "#175cd3"}
+    rows = []
+    for sev in ("high", "medium", "low"):
+        for cap in result["by_severity"][sev]:
+            rows.append(
+                '<tr><td class="sev" style="color:%s">%s</td><td><code>%s</code></td></tr>'
+                % (colors[sev], sev.upper(), _html_escape(cap))
+            )
+    for cap in result["removed"]:
+        rows.append('<tr><td class="sev" style="color:#667085">REMOVED</td><td><code>- %s</code></td></tr>'
+                    % _html_escape(cap))
+    if not rows:
+        rows.append('<tr><td colspan="2">No capability changes observed.</td></tr>')
+    notes = "".join("<li>%s</li>" % _html_escape(n) for n in result["notes"])
+    return """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>capdiff report</title>
+<style>
+body{font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:960px;margin:40px auto;color:#101828;padding:0 20px}
+h1{font-size:26px;margin-bottom:4px}.sub{color:#667085;margin-bottom:24px}
+table{border-collapse:collapse;width:100%%}td{padding:8px 10px;border-bottom:1px solid #eaecf0;vertical-align:top}
+td.sev{width:96px;font-weight:700;font-size:12px;letter-spacing:.04em}
+code{font-size:13px;word-break:break-all}.box{background:#f9fafb;border:1px solid #eaecf0;border-radius:8px;padding:14px 18px;margin:20px 0}
+.warn{background:#fffaeb;border-color:#fedf89}.meta{color:#667085;font-size:13px}
+</style></head><body>
+<h1>capdiff — capability change report</h1>
+<div class="sub">%s &rarr; %s &nbsp;|&nbsp; confidence: <b>%s</b> &nbsp;|&nbsp; max severity: <b>%s</b></div>
+<table>%s</table>
+%s
+<div class="box warn"><b>Security boundary</b><br>%s</div>
+<div class="meta">Generated by capdiff %s &middot; schema %s &middot; normalized observations only, not proof of safety.</div>
+</body></html>
+""" % (
+        _html_escape(str(result["old_label"])), _html_escape(str(result["new_label"])),
+        _html_escape(result["confidence"]), _html_escape(result["max_severity"]),
+        "".join(rows),
+        ("<ul>%s</ul>" % notes) if notes else "",
+        _html_escape(BOUNDARY), "0.1.0", SCHEMA_VERSION,
+    )
+
+
+def _html_escape(value) -> str:
+    return (str(value).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def render_badge(result: dict) -> str:
+    high = len(result["by_severity"]["high"])
+    medium = len(result["by_severity"]["medium"])
+    if result.get("confidence") not in ("high", None):
+        # Two identical low-confidence receipts produce an empty delta. A green
+        # "clean" badge in that case would be a false assurance.
+        label, value, color = "capdiff", "low confidence", "#b54708"
+    elif high:
+        label, value, color = "capdiff", "%d high" % high, "#b42318"
+    elif medium:
+        label, value, color = "capdiff", "%d medium" % medium, "#b54708"
+    else:
+        label, value, color = "capdiff", "clean", "#067647"
+    w1, w2 = 62, max(52, len(value) * 7 + 12)
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="20" role="img" '
+        'aria-label="%s: %s"><linearGradient id="s" x2="0" y2="100%%"><stop offset="0" '
+        'stop-color="#fff" stop-opacity=".7"/><stop offset=".1" stop-color="#aaa" '
+        'stop-opacity=".1"/><stop offset=".9" stop-color="#000" stop-opacity=".3"/>'
+        '<stop offset="1" stop-color="#000" stop-opacity=".5"/></linearGradient>'
+        '<rect rx="3" width="%d" height="20" fill="#555"/><rect rx="3" x="%d" width="%d" '
+        'height="20" fill="%s"/><rect rx="3" width="%d" height="20" fill="url(#s)"/>'
+        '<g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" '
+        'font-size="11"><text x="%d" y="15" fill="#010101" fill-opacity=".3">%s</text>'
+        '<text x="%d" y="14">%s</text><text x="%d" y="15" fill="#010101" fill-opacity=".3">%s</text>'
+        '<text x="%d" y="14">%s</text></g></svg>'
+        % (w1 + w2, label, value, w1 + w2, w1, w2, color, w1 + w2,
+           w1 // 2, label, w1 // 2, label,
+           w1 + w2 // 2, value, w1 + w2 // 2, value)
+    )

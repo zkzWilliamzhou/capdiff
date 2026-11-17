@@ -1,0 +1,11 @@
+capdiff  before -> after
+confidence: high   max severity: high
+
+  HIGH (3)
+    + net:dns:example.com:443
+    + proc:argv:f1aaab0cd18d8e47
+    + proc:exec:sh
+  MEDIUM (1)
+    + file:read:$ABS/etc/hostname
+
+capdiff is an auditable behavior-diff tool, NOT a sandbox or security boundary. Native extensions, ctypes, C libraries, non-Python children, and operations that already happened are outside its observation boundary.

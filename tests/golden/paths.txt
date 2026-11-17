@@ -1,0 +1,12 @@
+'data.txt' -> $ROOT/data.txt
+'./data.txt' -> $ROOT/data.txt
+'a/../b.txt' -> $ROOT/b.txt
+'/proj/root/x/y.py' -> $ROOT/x/y.py
+'/home/alice/.ssh/id_rsa' -> $HOME/.ssh/id_rsa
+'/etc/passwd' -> $ABS/etc/passwd
+'C:\\tmp\\a.txt' -> $ROOT/C:\tmp\a.txt
+'café/é.txt' -> $ROOT/café/é.txt
+'café/é.txt' -> $ROOT/café/é.txt
+'' -> None
+3 -> None
+b'/tmp/x' -> $ABS/tmp/x

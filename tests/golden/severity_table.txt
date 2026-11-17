@@ -1,0 +1,8 @@
+env:exposure:392e2b11e2a7493e low
+file:read:$ROOT/examples/demo/input.txt low
+file:write:$ROOT/examples/demo/output.txt low
+fs:listdir:$ROOT/examples/demo low
+net:dns:example.com:443 high
+proc:argv:f1aaab0cd18d8e47 high
+proc:exec:sh high
+file:read:$ABS/etc/hostname medium

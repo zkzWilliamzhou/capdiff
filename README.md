@@ -153,17 +153,6 @@ anything. Do not let an agent pass it.
 - `capdiff` does not detect prompt injection. It detects the *effect* of an
   injected action on auditable capabilities.
 
-## About the 105k-star target
-
-We did not treat 105,000 GitHub stars as an engineering KPI. Public data from
-November 2026 shows that focused CLI tools such as `fzf` (~84k) and `ripgrep`
-(~70k) sit below that threshold, while six-figure repositories are usually
-learning resources, model releases, or platform-backed agents. Stars measure
-attention, not usage. The plan optimises for time-to-first-result, a
-copy-paste install, a shareable report, a CI gate, and honest documentation.
-Those are controllable. A star count is not. See
-[docs/DECISION_LOG.md](docs/DECISION_LOG.md#star-target-honesty).
-
 ## Layout
 
 ```
